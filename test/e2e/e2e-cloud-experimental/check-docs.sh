@@ -274,7 +274,7 @@ run_cli_check() {
 
     while IFS= read -r flag; do
       [[ -z "$flag" ]] && continue
-      case "$flag" in --help|--version) continue ;; esac
+      case "$flag" in --help | --version) continue ;; esac
       # Word-boundary regex: treat letters/digits/_/- as continuation chars
       # so `--yes` does not match inside `--yes-i-accept-third-party-software`.
       local _pat="(^|[^a-zA-Z0-9_-])${flag}([^a-zA-Z0-9_-]|$)"
@@ -387,12 +387,12 @@ run_install_check() {
   # `\n` literals in printf strings are stripped first so tokens at line
   # ends (e.g. `routed\n"`) reduce to the bare identifier.
   tokenize_provider_block() {
-    printf '%s\n' "$1" \
-      | sed 's/\\n//g' \
-      | tr '"`,()|' '\n' \
-      | sed 's/[[:space:]]\+/\n/g' \
-      | grep -E '^[a-zA-Z][a-zA-Z0-9-]*$' \
-      | LC_ALL=C sort -u
+    printf '%s\n' "$1" |
+      sed 's/\\n//g' |
+      tr '"`,()|' '\n' |
+      sed 's/[[:space:]]\+/\n/g' |
+      grep -E '^[a-zA-Z][a-zA-Z0-9-]*$' |
+      LC_ALL=C sort -u
   }
 
   local _bootstrap_values _payload_values=""
@@ -406,7 +406,7 @@ run_install_check() {
     local v
     v="$(echo "$_raw" | tr -d '[:space:]')"
     [[ -z "$v" ]] && continue
-    case "$v" in install-*|start-windows-ollama) continue ;; esac
+    case "$v" in install-* | start-windows-ollama) continue ;; esac
     if ! grep -qxF -- "$v" <<<"$_bootstrap_values"; then
       echo "check-docs: [install] provider \"$v\" canonical but absent from $BOOTSTRAP_SH bootstrap_usage" >&2
       _drift=1
