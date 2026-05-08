@@ -141,6 +141,8 @@ config = { \
     'agents': {'defaults': {'model': {'primary': primary_model_ref}}}, \
     'models': {'mode': 'merge', 'providers': providers}, \
     'channels': dict({'defaults': {'configWrites': False}}, **_ch_cfg), \
+    'acp': {'enabled': True, 'backend': 'acpx', 'defaultAgent': 'openclaw'}, \
+    'update': {'checkOnStart': False}, \
     'gateway': { \
         'mode': 'local', \
         'controlUi': { \
@@ -148,7 +150,7 @@ config = { \
             'dangerouslyDisableDeviceAuth': disable_device_auth, \
             'allowedOrigins': origins, \
         }, \
-        'trustedProxies': ['127.0.0.1', '::1'], \
+        'trustedProxies': ['127.0.0.1', '::1', '172.16.0.0/12', '10.0.0.0/8'], \
         'auth': {'token': secrets.token_hex(32)} \
     } \
 }; \
@@ -194,10 +196,14 @@ USER root
 RUN mkdir -p /sandbox/.openclaw-data/logs \
         /sandbox/.openclaw-data/credentials \
         /sandbox/.openclaw-data/sandbox \
-    && chown sandbox:sandbox /sandbox/.openclaw-data/logs \
-        /sandbox/.openclaw-data/credentials \
+        /sandbox/.openclaw-data/agents/main/agent \
+        /sandbox/.openclaw-data/agents/main/sessions \
+    && chown -R gateway:sandbox /sandbox/.openclaw-data/agents \
+    && chmod -R 775 /sandbox/.openclaw-data/agents \
+    && chown gateway:gateway /sandbox/.openclaw-data/logs \
+    && chown sandbox:sandbox /sandbox/.openclaw-data/credentials \
         /sandbox/.openclaw-data/sandbox \
-    && for dir in logs credentials sandbox; do \
+    && for dir in logs credentials sandbox agents; do \
         if [ -L "/sandbox/.openclaw/$dir" ]; then true; \
         elif [ -e "/sandbox/.openclaw/$dir" ]; then \
             cp -a "/sandbox/.openclaw/$dir/." "/sandbox/.openclaw-data/$dir/" 2>/dev/null || true; \

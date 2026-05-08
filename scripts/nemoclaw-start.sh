@@ -163,6 +163,81 @@ verify_config_integrity() {
   fi
 }
 
+patch_openclaw_config() {
+  # Runtime config patching for XParse unified proxy (ADR-116, SPEC-095).
+  # Patches openclaw.json with env vars BEFORE harden_openclaw_symlinks locks it.
+  # INV-095-1: only runs when NEMOCLAW_RUNTIME_PATCH=1 AND uid=0.
+  [ "${NEMOCLAW_RUNTIME_PATCH:-}" = "1" ] || return 0
+  [ "$(id -u)" -eq 0 ] || { echo "[patch] skipped — not root" >&2; return 0; }
+
+  python3 - <<'PYPATCH'
+import json, os, hashlib
+from urllib.parse import urlparse
+
+config_path = "/sandbox/.openclaw/openclaw.json"
+hash_path = "/sandbox/.openclaw/.config-hash"
+
+os.chmod(config_path, 0o644)  # unlock for writing
+with open(config_path) as f:
+    cfg = json.load(f)
+
+# Patch provider baseUrl and apiKey (INV-095-6: only touch specified fields)
+base_url = os.environ.get("NEMOCLAW_INFERENCE_BASE_URL")
+api_key = os.environ.get("NEMOCLAW_INFERENCE_API_KEY")
+if base_url or api_key:
+    for prov in cfg.get("models", {}).get("providers", {}).values():
+        if base_url:
+            prov["baseUrl"] = base_url
+        if api_key:
+            prov["apiKey"] = api_key
+
+# Patch gateway auth token from env (ADR-129 Phase 3: deterministic token for auto-auth)
+token = os.environ.get("OPENCLAW_GATEWAY_TOKEN", "")
+if token:
+    cfg.setdefault("gateway", {}).setdefault("auth", {})["token"] = token
+    print(f"[runtime-patch] Set gateway token from env", file=__import__('sys').stderr)
+
+# Patch allowedOrigins from CHAT_UI_URL
+chat_ui_url = os.environ.get("CHAT_UI_URL")
+if chat_ui_url:
+    parsed = urlparse(chat_ui_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else None
+    if origin:
+        gw = cfg.get("gateway", {})
+        ctrl = gw.get("controlUi", {})
+        origins = ctrl.get("allowedOrigins", [])
+        if origin not in origins:
+            origins.append(origin)
+
+# RCA-005 RC-9: Ensure trustedProxies covers Docker bridge subnets.
+# Docker assigns bridge networks from 172.16.0.0/12 (172.16–172.31).
+# The build-time default ['127.0.0.1', '::1'] omits these, causing
+# "trusted_proxy_untrusted" auth failures when the ingress proxy
+# connects from a Docker bridge IP.
+required_cidrs = ['172.16.0.0/12', '10.0.0.0/8']
+gw = cfg.setdefault("gateway", {})
+proxies = gw.get("trustedProxies", [])
+for cidr in required_cidrs:
+    if cidr not in proxies:
+        proxies.append(cidr)
+gw["trustedProxies"] = proxies
+
+with open(config_path, "w") as f:
+    json.dump(cfg, f, indent=2)
+os.chmod(config_path, 0o444)  # re-lock
+
+# INV-095-2: regenerate hash to match patched config
+with open(config_path, "rb") as f:
+    h = hashlib.sha256(f.read()).hexdigest()
+os.chmod(hash_path, 0o644)  # unlock for writing
+with open(hash_path, "w") as f:
+    f.write(f"{h}  openclaw.json\n")
+os.chmod(hash_path, 0o444)  # re-lock
+PYPATCH
+
+  echo "[patch] openclaw.json patched from env vars" >&2
+}
+
 _read_gateway_token() {
   python3 - <<'PYTOKEN'
 import json
@@ -473,16 +548,26 @@ PYAUTOPAIR
 # NEMOCLAW_PROXY_HOST / NEMOCLAW_PROXY_PORT can be overridden at sandbox
 # creation time if the gateway IP or port changes in a future OpenShell release.
 # Ref: https://github.com/NVIDIA/NemoClaw/issues/626
-PROXY_HOST="${NEMOCLAW_PROXY_HOST:-10.200.0.1}"
-PROXY_PORT="${NEMOCLAW_PROXY_PORT:-3128}"
-_PROXY_URL="http://${PROXY_HOST}:${PROXY_PORT}"
-_NO_PROXY_VAL="localhost,127.0.0.1,::1,${PROXY_HOST}"
-export HTTP_PROXY="$_PROXY_URL"
-export HTTPS_PROXY="$_PROXY_URL"
-export NO_PROXY="$_NO_PROXY_VAL"
-export http_proxy="$_PROXY_URL"
-export https_proxy="$_PROXY_URL"
-export no_proxy="$_NO_PROXY_VAL"
+# RCA-005 RC-8: Use `-` (not `:-`) so NEMOCLAW_PROXY_HOST="" disables proxy.
+# Fleet/Docker deployments set NEMOCLAW_PROXY_HOST="" to bypass the OpenShell
+# proxy (10.200.0.1).  The `:-` expansion treats empty as unset, defaulting to
+# the OpenShell IP — which doesn't exist in Docker, causing LLM request timeouts.
+PROXY_HOST="${NEMOCLAW_PROXY_HOST-10.200.0.1}"
+if [ -z "$PROXY_HOST" ]; then
+  # Fleet deployment: no OpenShell proxy available (ADR-116, INV-095-4).
+  # Unset all proxy env vars so containers connect directly via Docker network.
+  unset HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy 2>/dev/null || true
+else
+  PROXY_PORT="${NEMOCLAW_PROXY_PORT:-3128}"
+  _PROXY_URL="http://${PROXY_HOST}:${PROXY_PORT}"
+  _NO_PROXY_VAL="localhost,127.0.0.1,::1,${PROXY_HOST}"
+  export HTTP_PROXY="$_PROXY_URL"
+  export HTTPS_PROXY="$_PROXY_URL"
+  export NO_PROXY="$_NO_PROXY_VAL"
+  export http_proxy="$_PROXY_URL"
+  export https_proxy="$_PROXY_URL"
+  export no_proxy="$_NO_PROXY_VAL"
+fi
 
 # OpenShell re-injects narrow NO_PROXY/no_proxy=127.0.0.1,localhost,::1 every
 # time a user connects via `openshell sandbox connect`.  The connect path spawns
@@ -505,7 +590,14 @@ _PROXY_ENV_FILE="/tmp/nemoclaw-proxy-env.sh"
 # then write a fresh file.
 rm -f "$_PROXY_ENV_FILE" 2>/dev/null || true
 {
-  cat <<PROXYEOF
+  if [ -z "$PROXY_HOST" ]; then
+    # Fleet mode: clear proxy vars in connect sessions (INV-095-4)
+    cat <<'PROXYEOF'
+# Proxy disabled (Fleet deployment — no OpenShell proxy)
+unset HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy 2>/dev/null || true
+PROXYEOF
+  else
+    cat <<PROXYEOF
 # Proxy configuration (overrides narrow OpenShell defaults on connect)
 export HTTP_PROXY="$_PROXY_URL"
 export HTTPS_PROXY="$_PROXY_URL"
@@ -514,6 +606,7 @@ export http_proxy="$_PROXY_URL"
 export https_proxy="$_PROXY_URL"
 export no_proxy="$_NO_PROXY_VAL"
 PROXYEOF
+  fi
   # Tool cache redirects — generated from _TOOL_REDIRECTS (single source of truth)
   echo '# Tool cache redirects — /sandbox is Landlock read-only (#804)'
   for _redir in "${_TOOL_REDIRECTS[@]}"; do
@@ -560,6 +653,7 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "[SECURITY] Config integrity check failed — refusing to start (non-root mode)" >&2
     exit 1
   fi
+  patch_openclaw_config
   export_gateway_token
   install_configure_guard
   configure_messaging_channels
@@ -641,7 +735,8 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 600 /tmp/auto-pair.log
 
   # Start gateway in background, auto-pair, then wait
-  nohup "$OPENCLAW" gateway run >/tmp/gateway.log 2>&1 &
+  # --bind lan: listen on 0.0.0.0 so ingress proxy can reach us (ADR-110)
+  nohup "$OPENCLAW" gateway run --bind lan >/tmp/gateway.log 2>&1 &
   GATEWAY_PID=$!
   echo "[gateway] openclaw gateway launched (pid $GATEWAY_PID)" >&2
   trap cleanup SIGTERM SIGINT
@@ -654,8 +749,18 @@ fi
 
 # ── Root path (full privilege separation via gosu) ─────────────
 
+# Fix EACCES on .openclaw-data subdirectories (ADR-129 Phase 3).
+# Dockerfile only sets top-level permissions; subdirectories created at runtime
+# (e.g. agents/main/sessions/) inherit 755 from the sandbox user, causing EACCES
+# when the gateway user writes. Recursive chmod ensures all dirs/files are writable.
+if [ -d /sandbox/.openclaw-data ]; then
+  find /sandbox/.openclaw-data -type d -exec chmod 777 {} + 2>/dev/null || true
+  find /sandbox/.openclaw-data -type f -exec chmod 666 {} + 2>/dev/null || true
+fi
+
 # Verify config integrity before starting anything
 verify_config_integrity
+patch_openclaw_config
 export_gateway_token
 install_configure_guard
 
@@ -672,14 +777,13 @@ if [ ${#NEMOCLAW_CMD[@]} -gt 0 ]; then
   exec gosu sandbox "${NEMOCLAW_CMD[@]}"
 fi
 
-# SECURITY: Protect gateway log from sandbox user tampering
+# SECURITY: Log files stay root-owned (mode 600). Root opens them for redirect,
+# child processes (gateway/sandbox) inherit the open file descriptor.
+# This avoids fs.protected_regular=2 failures on Ubuntu 22.04+ kernels (ADR-103).
 touch /tmp/gateway.log
-chown gateway:gateway /tmp/gateway.log
 chmod 600 /tmp/gateway.log
 
-# Separate log for auto-pair so sandbox user can write to it
 touch /tmp/auto-pair.log
-chown sandbox:sandbox /tmp/auto-pair.log
 chmod 600 /tmp/auto-pair.log
 
 # Verify ALL symlinks in .openclaw point to expected .openclaw-data targets.
@@ -697,7 +801,8 @@ harden_openclaw_symlinks
 # SECURITY: The sandbox user cannot kill this process because it runs
 # under a different UID. The fake-HOME attack no longer works because
 # the agent cannot restart the gateway with a tampered config.
-nohup gosu gateway "$OPENCLAW" gateway run >/tmp/gateway.log 2>&1 &
+# --bind lan: listen on 0.0.0.0 so ingress proxy can reach us (ADR-110)
+nohup gosu gateway "$OPENCLAW" gateway run --bind lan >/tmp/gateway.log 2>&1 &
 GATEWAY_PID=$!
 echo "[gateway] openclaw gateway launched as 'gateway' user (pid $GATEWAY_PID)" >&2
 trap cleanup SIGTERM SIGINT
